@@ -72,10 +72,38 @@ class ClaimedSms(BaseModel):
     claimed_at: datetime
 
 
+class ChannelState(BaseModel):
+    """Live view of a single sending channel slot."""
+
+    channel_id: int
+    dedicated_account_id: int | None = None
+    message_id: int | None = None
+    account_id: int | None = None
+    account_name: str | None = None
+    account_tier: str | None = None
+    lane: Lane | None = None
+    worker_id: str | None = None
+    lease_until: datetime | None = None
+
+
+class AccountSnapshot(BaseModel):
+    """Point-in-time queue & concurrency metrics for a single account."""
+
+    account_id: int
+    name: str
+    tier: str
+    guaranteed_channels: int
+    in_flight: int
+    queued_tx: int
+    queued_bulk: int
+    sent_total: int
+
+
 class QueueSnapshot(BaseModel):
     """Point-in-time summary of queue depths and active channels."""
 
     active_channels: int
+    total_channels: int
     tx_channels_used: int
     vip_channels_used: int
     standard_channels_used: int
@@ -83,3 +111,16 @@ class QueueSnapshot(BaseModel):
     bulk_queue_depth: int
     processing_count: int
     scheduled_count: int
+    channels: list[ChannelState] = Field(default_factory=list)
+    accounts: list[AccountSnapshot] = Field(default_factory=list)
+
+
+class PostgresHealthStats(BaseModel):
+    """PostgreSQL internal table bloat, index size, and connection health metrics."""
+
+    live_tuples: int = 0
+    dead_tuples: int = 0
+    table_size_mb: float = 0.0
+    index_size_mb: float = 0.0
+    active_connections: int = 0
+    autovacuum_count: int = 0

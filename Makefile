@@ -1,4 +1,4 @@
-.PHONY: up down reset-vol venv install init-db reset-db test lint run-smoke run-demo run-1h
+.PHONY: up down reset-vol venv install config init-db reset-db test lint run-smoke run-demo run-1h
 
 PYTHON ?= python3
 VENV ?= .venv
@@ -19,6 +19,9 @@ venv:
 	$(BIN)/pip install -e ".[dev]"
 
 install: venv
+
+config:
+	$(BIN)/pgqueue config
 
 init-db:
 	$(BIN)/pgqueue db init

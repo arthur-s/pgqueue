@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+import contextlib
+import logging
+import random
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 
 from pgqueue.db.listener import WakeupListener
 from pgqueue.db.repository import QueueBackend
-from pgqueue.worker.gateway import MockSmsGateway
+from pgqueue.models import AccountConfig, ClaimedSms
+from pgqueue.worker.gateway import MockSmsGateway, SendOutcome, SendResult
+
+logger = logging.getLogger(__name__)
+
+ClaimLatencyCallback = Callable[[float], None]
+DeliveryCallback = Callable[[ClaimedSms, SendResult, str, datetime], None]
+CrashCallback = Callable[[ClaimedSms], None]
 
 
 class WorkerPool:
@@ -23,6 +35,13 @@ class WorkerPool:
         concurrency: int = 10,
         lease_duration: timedelta = timedelta(seconds=30),
         tx_reserved_channels: int = 2,
+        retry_base_backoff_seconds: float = 5.0,
+        poll_fallback_seconds: float = 1.0,
+        contention_jitter_ms: int = 15,
+        accounts: dict[int, AccountConfig] | None = None,
+        on_claim_latency: ClaimLatencyCallback | None = None,
+        on_delivery: DeliveryCallback | None = None,
+        on_simulated_crash: CrashCallback | None = None,
     ) -> None:
         self._backend = backend
         self._gateway = gateway
@@ -31,7 +50,118 @@ class WorkerPool:
         self._concurrency = concurrency
         self._lease_duration = lease_duration
         self._tx_reserved_channels = tx_reserved_channels
+        self._retry_base_backoff = retry_base_backoff_seconds
+        self._poll_fallback = poll_fallback_seconds
+        self._contention_jitter_ms = contention_jitter_ms
+        self._accounts = accounts or {}
+        self._on_claim_latency = on_claim_latency
+        self._on_delivery = on_delivery
+        self._on_simulated_crash = on_simulated_crash
+
+    async def _worker_loop(self, worker_id: str, stop_event: asyncio.Event) -> None:
+        rng = random.Random(hash(worker_id))
+        last_gen = self._listener.generation if self._listener else 0
+        consecutive_empty = 0
+
+        while not stop_event.is_set():
+            try:
+                t0 = time.perf_counter()
+                claimed = await self._backend.claim_next(
+                    worker_id=worker_id,
+                    lease_duration=self._lease_duration,
+                    tx_reserved_channels=self._tx_reserved_channels,
+                )
+                claim_ms = (time.perf_counter() - t0) * 1000.0
+                if self._on_claim_latency is not None:
+                    self._on_claim_latency(claim_ms)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Worker %s claim error: %s", worker_id, exc)
+                await asyncio.sleep(0.5)
+                continue
+
+            if claimed is None:
+                consecutive_empty += 1
+                # Short jitter retries handle 1-2ms FOR NO KEY UPDATE contention on ramp-up
+                if consecutive_empty <= 2:
+                    jitter_sec = rng.uniform(0.005, max(0.01, self._contention_jitter_ms / 1000.0))
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=jitter_sec)
+                    continue
+
+                if self._listener is not None:
+                    last_gen = await self._listener.wait(last_gen, timeout=self._poll_fallback)
+                else:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=self._poll_fallback)
+                consecutive_empty = 0
+                continue
+
+            consecutive_empty = 0
+            # Send SMS strictly OUTSIDE any database transaction
+            result = await self._gateway.send(claimed)
+            finished_at = datetime.now(UTC)
+
+            if result.outcome == SendOutcome.SIMULATED_CRASH:
+                # Intentionally drop ack/nack so Reaper recovers the expired channel lease
+                if self._on_simulated_crash is not None:
+                    self._on_simulated_crash(claimed)
+                continue
+
+            try:
+                if result.outcome == SendOutcome.SENT:
+                    acked = await self._backend.ack(
+                        message_id=claimed.message_id,
+                        channel_id=claimed.channel_id,
+                        worker_id=worker_id,
+                    )
+                    final_status = "sent" if acked else "stale"
+                elif result.outcome == SendOutcome.PERMANENT_ERROR:
+                    final_status = await self._backend.nack(
+                        message_id=claimed.message_id,
+                        channel_id=claimed.channel_id,
+                        worker_id=worker_id,
+                        error=result.error_message or "permanent error",
+                        permanent=True,
+                        backoff=timedelta(0),
+                    )
+                else:
+                    backoff_sec = self._retry_base_backoff * (2 ** max(0, claimed.attempts - 1))
+                    final_status = await self._backend.nack(
+                        message_id=claimed.message_id,
+                        channel_id=claimed.channel_id,
+                        worker_id=worker_id,
+                        error=result.error_message or "transient error",
+                        permanent=False,
+                        backoff=timedelta(seconds=backoff_sec),
+                    )
+
+                if self._on_delivery is not None:
+                    self._on_delivery(claimed, result, final_status, finished_at)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.exception(
+                    "Worker %s ack/nack error on msg=%s: %s",
+                    worker_id,
+                    claimed.message_id,
+                    exc,
+                )
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """Launch worker tasks and wait for graceful shutdown on stop_event."""
-        raise NotImplementedError("TODO (Stage 2): Spawn async worker loops.")
+        tasks = [
+            asyncio.create_task(
+                self._worker_loop(f"{self._worker_prefix}-{i}", stop_event),
+                name=f"pgqueue-{self._worker_prefix}-{i}",
+            )
+            for i in range(1, self._concurrency + 1)
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
