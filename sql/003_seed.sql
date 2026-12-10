@@ -1,0 +1,6 @@
+-- 003_seed.sql
+-- TODO (Stage 1): Seed default sending_channels (1..10) and benchmark accounts:
+--   - VIP-1 (guaranteed=3, max=6, weight=3.0)
+--   - VIP-2 (guaranteed=2, max=5, weight=2.0)
+--   - Standard Bulk A..E (guaranteed=0, max=3, weight=1.0, burst_allowed=TRUE)
+--   - Transactional OTP accounts (guaranteed=0, max=3, weight=1.0)

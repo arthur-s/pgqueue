@@ -1,0 +1,11 @@
+-- 001_schema.sql
+-- TODO (Stage 1): Define core PostgreSQL schema for pgqueue:
+--   - Extension: pg_stat_statements (optional / IF NOT EXISTS)
+--   - Table: accounts (QoS policies: guaranteed_channels, max_channels, burst_allowed, weight, vtime)
+--   - Table: sending_channels (N channel slots, lease_until, last_vtime, fillfactor=80)
+--   - Table: sms_messages (lane, status, attempts, available_at, lease_until, campaign_id)
+--   - Partial indexes:
+--       * idx_sms_queued_lane_acct_id ON sms_messages (lane, account_id, id) WHERE status = 'queued'
+--       * idx_sms_scheduled_due ON sms_messages (available_at, id) WHERE status = 'scheduled'
+--       * idx_sms_campaign_queued ON sms_messages (campaign_id) WHERE status IN ('queued', 'scheduled')
+--   - Per-table autovacuum tuning for sms_messages and sending_channels

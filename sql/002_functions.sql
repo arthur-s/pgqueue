@@ -1,0 +1,7 @@
+-- 002_functions.sql
+-- TODO (Stage 1): Implement PL/pgSQL queue primitives:
+--   - claim_next_sms(p_worker_id TEXT, p_lease_interval INTERVAL, p_tx_reserved INT)
+--   - ack_sms(p_message_id BIGINT, p_channel_id INT, p_worker_id TEXT)
+--   - nack_sms(p_message_id BIGINT, p_channel_id INT, p_worker_id TEXT, p_error TEXT, p_permanent BOOLEAN, p_backoff INTERVAL)
+--   - reclaim_expired_leases(p_backoff INTERVAL)
+--   - promote_scheduled_sms(p_batch_size INT)
