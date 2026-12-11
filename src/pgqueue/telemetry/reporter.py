@@ -662,7 +662,7 @@ SINGLE_HTML_TEMPLATE = Template("""<!DOCTYPE html>
     h1 { margin: 0; font-size: 1.7rem; }
     .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; background: #dbeafe; color: #1d4ed8; margin-left: 8px; }
     .meta-line { color: var(--muted); font-size: 0.9rem; margin-top: 6px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 24px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; margin-bottom: 24px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; box-shadow: 0 1px 2px rgba(15,23,42,0.04); }
     .kpi-label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; color: var(--muted); font-weight: 600; }
     .kpi-value { font-size: 1.5rem; font-weight: 700; margin-top: 4px; color: var(--text); }
