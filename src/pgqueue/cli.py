@@ -7,13 +7,17 @@ import contextlib
 import logging
 import os
 import platform
+import random
 import signal
+import socket
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.live import Live
+from rich.panel import Panel
 from rich.table import Table
 
 from pgqueue.config import Settings
@@ -28,11 +32,12 @@ from pgqueue.db.pool import (
 from pgqueue.db.repository import PostgresQueueRepository
 from pgqueue.loadgen.generator import LoadGenerator
 from pgqueue.loadgen.profiles import get_profile
+from pgqueue.models import ClaimedSms, Lane, NewSmsMessage
 from pgqueue.telemetry.collector import TelemetryCollector
 from pgqueue.telemetry.dashboard import LiveDashboard
 from pgqueue.telemetry.reporter import build_comparison_report, build_single_run_report
 from pgqueue.telemetry.schema import PhaseMeta, RunMetadata
-from pgqueue.worker.gateway import MockSmsGateway
+from pgqueue.worker.gateway import MockSmsGateway, SendResult
 from pgqueue.worker.maintenance import run_promoter_loop, run_reaper_loop
 from pgqueue.worker.runner import WorkerPool
 
@@ -186,7 +191,10 @@ def db_reset(
 
 @app.command("worker")
 def run_worker(
-    worker_id: str = typer.Option("worker", help="Worker prefix identifier."),
+    worker_id: str | None = typer.Option(
+        None,
+        help="Worker prefix identifier (default: container/host hostname).",
+    ),
     concurrency: int | None = typer.Option(None, help="Async worker count (default: auto/config)."),
     latency_ms: float | None = typer.Option(None, help="Override mock SMS send delay (ms)."),
     with_maintenance: bool = typer.Option(
@@ -194,10 +202,30 @@ def run_worker(
         help="Also run Reaper and Promoter background loops in this process.",
     ),
 ) -> None:
-    """Run standalone worker pool (can be launched in multiple terminals concurrently)."""
+    """Run standalone worker pool (supports multiple processes or scaled Docker containers)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logger = logging.getLogger("pgqueue.worker")
     settings = _build_settings(latency_ms=latency_ms)
+    eff_worker_id = worker_id or socket.gethostname()
     eff_concurrency = concurrency or settings.effective_worker_concurrency
+
+    def _log_delivery(
+        sms: ClaimedSms,
+        result: SendResult,
+        final_status: str,
+        _finished_at: datetime,
+    ) -> None:
+        lane_name = "TX" if sms.lane == Lane.TRANSACTIONAL else "BULK"
+        logger.info(
+            "[%s] ch=%d acct=%d lane=%s msg=%d status=%s latency=%.0fms",
+            eff_worker_id,
+            sms.channel_id,
+            sms.account_id,
+            lane_name,
+            sms.message_id,
+            final_status,
+            result.latency_ms,
+        )
 
     async def _run() -> None:
         stop_event = asyncio.Event()
@@ -206,7 +234,7 @@ def run_worker(
         async with create_pool(
             settings.database_url,
             min_size=settings.db_pool_min_size,
-            max_size=settings.effective_db_pool_max_size,
+            max_size=max(settings.effective_db_pool_max_size, eff_concurrency + 6),
         ) as pool:
             repo = PostgresQueueRepository(pool)
             listener = WakeupListener(settings.database_url)
@@ -217,23 +245,29 @@ def run_worker(
                 max_latency_ms=settings.gateway_max_latency_ms,
                 transient_error_rate=settings.gateway_transient_error_rate,
                 permanent_error_rate=settings.gateway_permanent_error_rate,
+                seed=hash(eff_worker_id),
             )
             workers = WorkerPool(
                 repo,
                 gateway,
                 listener,
-                worker_prefix=worker_id,
+                worker_prefix=eff_worker_id,
                 concurrency=eff_concurrency,
                 lease_duration=timedelta(seconds=settings.lease_seconds),
                 tx_reserved_channels=settings.effective_tx_reserved_channels,
                 retry_base_backoff_seconds=settings.retry_base_backoff_seconds,
                 poll_fallback_seconds=settings.poll_fallback_seconds,
                 contention_jitter_ms=settings.claim_contention_jitter_ms,
+                on_delivery=_log_delivery,
             )
-            console.print(
-                f"[cyan]Starting worker '{worker_id}'[/cyan] "
-                f"(concurrency={eff_concurrency}, global_channels={settings.effective_channels}, "
-                f"gateway_delay={settings.gateway_mean_latency_ms:.0f}ms). Press Ctrl+C to stop."
+            logger.info(
+                "Starting worker '%s' (concurrency=%d, global_channels=%d, "
+                "gateway_delay=%.0fms, maintenance=%s)",
+                eff_worker_id,
+                eff_concurrency,
+                settings.effective_channels,
+                settings.gateway_mean_latency_ms,
+                with_maintenance,
             )
             tasks = [
                 asyncio.create_task(listener.run(stop_event)),
@@ -264,6 +298,156 @@ def run_worker(
     asyncio.run(_run())
 
 
+@app.command("maintenance")
+def run_maintenance() -> None:
+    """Run dedicated background Reaper (lease recovery) and Promoter (scheduled -> queued)."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logger = logging.getLogger("pgqueue.maintenance")
+    settings = Settings()
+
+    async def _run() -> None:
+        stop_event = asyncio.Event()
+        _install_signal_handlers(stop_event)
+
+        async with create_pool(settings.database_url, min_size=2, max_size=6) as pool:
+            repo = PostgresQueueRepository(pool)
+            logger.info(
+                "Starting maintenance service (reaper=%.1fs, promoter=%.1fs)",
+                settings.reaper_interval_seconds,
+                settings.promoter_interval_seconds,
+            )
+            await asyncio.gather(
+                run_reaper_loop(
+                    repo,
+                    stop_event,
+                    interval_seconds=settings.reaper_interval_seconds,
+                    retry_backoff=timedelta(seconds=settings.retry_base_backoff_seconds),
+                ),
+                run_promoter_loop(
+                    repo,
+                    stop_event,
+                    interval_seconds=settings.promoter_interval_seconds,
+                ),
+            )
+
+    asyncio.run(_run())
+
+
+@app.command("enqueue")
+def enqueue_messages(
+    account_id: int = typer.Option(
+        3, "--account", "-a", help="Account ID (1-2 VIP, 3-7 bulk, 8-17 OTP)."
+    ),
+    count: int = typer.Option(10, "--count", "-c", min=1, help="Number of SMS to enqueue."),
+    lane: str = typer.Option("bulk", "--lane", "-l", help="Traffic lane: 'tx' or 'bulk'."),
+    campaign_id: int | None = typer.Option(None, help="Optional campaign ID for bulk tracking."),
+) -> None:
+    """Enqueue a batch of SMS into PostgreSQL (handy with distributed worker containers)."""
+    lane_clean = lane.strip().lower()
+    if lane_clean in ("tx", "transactional", "1"):
+        lane_enum = Lane.TRANSACTIONAL
+    elif lane_clean in ("bulk", "2"):
+        lane_enum = Lane.BULK
+    else:
+        console.print(f"[red]Invalid lane '{lane}'. Use 'tx' or 'bulk'.[/red]")
+        raise typer.Exit(code=1)
+
+    settings = Settings()
+    rng = random.Random()
+    batch = [
+        NewSmsMessage(
+            account_id=account_id,
+            campaign_id=campaign_id,
+            lane=lane_enum,
+            phone=f"+79{rng.randint(100000000, 999999999)}",
+            body=f"[{'OTP' if lane_enum == Lane.TRANSACTIONAL else 'BULK'}] Manual msg #{i + 1}",
+            max_attempts=settings.max_attempts,
+        )
+        for i in range(count)
+    ]
+
+    async def _run() -> int:
+        async with create_pool(settings.database_url, min_size=1, max_size=4) as pool:
+            repo = PostgresQueueRepository(pool)
+            return await repo.enqueue_batch(batch)
+
+    inserted = asyncio.run(_run())
+    console.print(
+        f"[green]Enqueued {inserted:,} SMS[/green] "
+        f"(account={account_id}, lane={lane_enum.name}, campaign_id={campaign_id})."
+    )
+
+
+@app.command("watch")
+def watch_queue(
+    refresh_hz: float = typer.Option(2.0, help="Dashboard refresh rate (Hz)."),
+) -> None:
+    """Live terminal monitor for channels, worker containers, and queues (read-only)."""
+    settings = Settings()
+
+    async def _run() -> None:
+        stop_event = asyncio.Event()
+        _install_signal_handlers(stop_event)
+
+        async with create_pool(settings.database_url, min_size=1, max_size=4) as pool:
+            repo = PostgresQueueRepository(pool)
+            interval = 1.0 / max(0.5, refresh_hz)
+
+            def _build_view(snap, health, counts):
+                ch_table = Table(title="Sending Channels (Global Pool)", expand=True)
+                ch_table.add_column("CH", justify="right", style="cyan", width=4)
+                ch_table.add_column("Account", style="white")
+                ch_table.add_column("Tier", width=8)
+                ch_table.add_column("Lane", width=6)
+                ch_table.add_column("Worker / Container", style="yellow")
+                ch_table.add_column("Msg ID", justify="right", width=9)
+
+                for ch in snap.channels:
+                    if ch.message_id is None:
+                        ch_table.add_row(str(ch.channel_id), "[dim]idle[/dim]", "-", "-", "-", "-")
+                    else:
+                        t_style = "bold gold1" if ch.account_tier == "vip" else "white"
+                        l_label = (
+                            "[bold green]TX[/bold green]"
+                            if ch.lane == Lane.TRANSACTIONAL
+                            else "[blue]BULK[/blue]"
+                        )
+                        ch_table.add_row(
+                            str(ch.channel_id),
+                            f"[{t_style}]{ch.account_name or ch.account_id}[/{t_style}]",
+                            f"[{t_style}]{ch.account_tier or '-'}[/{t_style}]",
+                            l_label,
+                            ch.worker_id or "-",
+                            str(ch.message_id),
+                        )
+
+                summary_line = (
+                    f"Active: [bold cyan]{snap.active_channels}/{snap.total_channels}[/bold cyan]"
+                    f" | Queued TX/Bulk/Retry: [bold]{snap.tx_queue_depth}/{snap.bulk_queue_depth}/"
+                    f"{snap.scheduled_count}[/bold] | "
+                    f"Sent: [bold green]{counts.get('sent', 0):,}[/bold green] | "
+                    f"Failed/Dead: {counts.get('failed', 0)}/{counts.get('dead', 0)} | "
+                    f"PG Dead Tuples: {health.dead_tuples:,}"
+                )
+                return Panel(
+                    ch_table, title="pgqueue watch", subtitle=summary_line, border_style="cyan"
+                )
+
+            snap = await repo.get_snapshot()
+            health = await repo.get_health_stats()
+            counts = await repo.get_status_counts()
+            with Live(_build_view(snap, health, counts), refresh_per_second=refresh_hz) as live:
+                while not stop_event.is_set():
+                    snap = await repo.get_snapshot()
+                    health = await repo.get_health_stats()
+                    counts = await repo.get_status_counts()
+                    live.update(_build_view(snap, health, counts))
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=interval)
+
+    asyncio.run(_run())
+
+
 @app.command("run")
 def run_benchmark(
     profile: str = typer.Option(
@@ -286,6 +470,10 @@ def run_benchmark(
     no_tui: bool = typer.Option(False, help="Disable live Rich dashboard (structured logs mode)."),
     skip_report: bool = typer.Option(False, help="Skip automatic report generation at end."),
     no_reset: bool = typer.Option(False, help="Do not truncate sms_messages before run."),
+    external_workers: bool = typer.Option(
+        False,
+        help="Use external/Docker worker containers instead of spawning in-process workers.",
+    ),
 ) -> None:
     """Run full local load test (workers + maintenance + load generator + telemetry + report)."""
     settings = _build_settings(channels=channels, latency_ms=latency_ms, load_scale=load_scale)
@@ -393,29 +581,36 @@ def run_benchmark(
                 on_canceled=collector.record_canceled,
             )
 
-            bg_tasks = [
-                asyncio.create_task(listener.run(stop_event), name="listener"),
-                asyncio.create_task(workers.run(stop_event), name="workers"),
-                asyncio.create_task(
-                    run_reaper_loop(
-                        repo,
-                        stop_event,
-                        interval_seconds=settings.reaper_interval_seconds,
-                        retry_backoff=timedelta(seconds=settings.retry_base_backoff_seconds),
-                        on_reclaim=collector.record_reclaimed,
-                    ),
-                    name="reaper",
-                ),
-                asyncio.create_task(
-                    run_promoter_loop(
-                        repo,
-                        stop_event,
-                        interval_seconds=settings.promoter_interval_seconds,
-                    ),
-                    name="promoter",
-                ),
+            bg_tasks: list[asyncio.Task[None]] = [
                 asyncio.create_task(collector.run_sampler(stop_event), name="sampler"),
             ]
+            if not external_workers:
+                bg_tasks.extend(
+                    [
+                        asyncio.create_task(listener.run(stop_event), name="listener"),
+                        asyncio.create_task(workers.run(stop_event), name="workers"),
+                        asyncio.create_task(
+                            run_reaper_loop(
+                                repo,
+                                stop_event,
+                                interval_seconds=settings.reaper_interval_seconds,
+                                retry_backoff=timedelta(
+                                    seconds=settings.retry_base_backoff_seconds
+                                ),
+                                on_reclaim=collector.record_reclaimed,
+                            ),
+                            name="reaper",
+                        ),
+                        asyncio.create_task(
+                            run_promoter_loop(
+                                repo,
+                                stop_event,
+                                interval_seconds=settings.promoter_interval_seconds,
+                            ),
+                            name="promoter",
+                        ),
+                    ]
+                )
             if not no_tui:
                 dashboard = LiveDashboard(collector)
                 bg_tasks.append(asyncio.create_task(dashboard.run(stop_event), name="dashboard"))

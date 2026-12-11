@@ -65,6 +65,37 @@ make run-1h
 
 ---
 
+## Мультиконтейнерный режим (Docker Compose `--profile distributed`)
+
+Архитектура `pgqueue` изначально распределённая: все воркеры координируются исключительно через PostgreSQL (`sending_channels`, `accounts`, `SKIP LOCKED`, `LISTEN/NOTIFY`, leases).
+
+Чтобы продемонстрировать работу нескольких независимых контейнеров на общих 10 каналах и проверить восстановление после `SIGKILL`:
+
+```bash
+# 1. Поднять PostgreSQL + init + maintenance (Reaper/Promoter) + 3 контейнера воркеров (3 x 5 = 15 воркеров на 10 каналов)
+make up-distributed WORKERS=3
+
+# 2. В отдельном терминале открыть живой монитор каналов и контейнеров:
+make watch
+
+# 3. Закинуть пачку bulk SMS, VIP-рассылку и OTP прямо из CLI:
+.venv/bin/pgqueue enqueue --account 3 --count 200 --lane bulk --campaign-id 101
+.venv/bin/pgqueue enqueue --account 1 --count 60 --lane bulk --campaign-id 102
+.venv/bin/pgqueue enqueue --account 8 --count 10 --lane tx
+
+# 4. (Опционально) Убить один из контейнеров воркеров на лету и пронаблюдать возврат lease через Reaper:
+docker kill pgqueue-worker-2
+make logs-workers
+
+# 5. Либо прогнать сценарный генератор нагрузки против запущенных контейнеров воркеров:
+.venv/bin/pgqueue run --profile smoke-2m --external-workers
+
+# 6. Остановить распределённый стенд:
+make down-distributed
+```
+
+---
+
 ## Основные переменные конфигурации (`.env`)
 
 | Переменная | По умолчанию | Назначение |

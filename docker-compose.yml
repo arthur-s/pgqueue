@@ -16,7 +16,7 @@ services:
       - "-c"
       - "pg_stat_statements.track=all"
       - "-c"
-      - "max_connections=100"
+      - "max_connections=150"
       - "-c"
       - "shared_buffers=256MB"
       - "-c"
@@ -34,6 +34,67 @@ services:
       interval: 3s
       timeout: 3s
       retries: 15
+
+  # ----------------------------------------------------------------------------
+  # Optional distributed multi-container mode:
+  #   docker compose --profile distributed up -d --build --scale worker=3
+  # ----------------------------------------------------------------------------
+  db-init:
+    image: pgqueue:local
+    build: .
+    profiles: ["distributed"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGQUEUE_DATABASE_URL: postgresql://${POSTGRES_USER:-pgqueue}:${POSTGRES_PASSWORD:-pgqueue}@postgres:5432/${POSTGRES_DB:-pgqueue}
+      PGQUEUE_CHANNELS: ${PGQUEUE_CHANNELS:-10}
+      PGQUEUE_TX_RESERVED_CHANNELS: ${PGQUEUE_TX_RESERVED_CHANNELS:-auto}
+      PGQUEUE_VIP1_GUARANTEED_CHANNELS: ${PGQUEUE_VIP1_GUARANTEED_CHANNELS:-auto}
+      PGQUEUE_VIP2_GUARANTEED_CHANNELS: ${PGQUEUE_VIP2_GUARANTEED_CHANNELS:-auto}
+      PGQUEUE_STANDARD_MAX_CHANNELS: ${PGQUEUE_STANDARD_MAX_CHANNELS:-auto}
+      PGQUEUE_BURST_ALLOWED: ${PGQUEUE_BURST_ALLOWED:-true}
+    command: ["db", "init"]
+    restart: "no"
+
+  maintenance:
+    image: pgqueue:local
+    build: .
+    profiles: ["distributed"]
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      PGQUEUE_DATABASE_URL: postgresql://${POSTGRES_USER:-pgqueue}:${POSTGRES_PASSWORD:-pgqueue}@postgres:5432/${POSTGRES_DB:-pgqueue}
+      PGQUEUE_REAPER_INTERVAL_SECONDS: ${PGQUEUE_REAPER_INTERVAL_SECONDS:-5}
+      PGQUEUE_PROMOTER_INTERVAL_SECONDS: ${PGQUEUE_PROMOTER_INTERVAL_SECONDS:-1}
+      PGQUEUE_RETRY_BASE_BACKOFF_SECONDS: ${PGQUEUE_RETRY_BASE_BACKOFF_SECONDS:-5}
+    command: ["maintenance"]
+    restart: unless-stopped
+
+  worker:
+    image: pgqueue:local
+    build: .
+    profiles: ["distributed"]
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      PGQUEUE_DATABASE_URL: postgresql://${POSTGRES_USER:-pgqueue}:${POSTGRES_PASSWORD:-pgqueue}@postgres:5432/${POSTGRES_DB:-pgqueue}
+      PGQUEUE_CHANNELS: ${PGQUEUE_CHANNELS:-10}
+      PGQUEUE_TX_RESERVED_CHANNELS: ${PGQUEUE_TX_RESERVED_CHANNELS:-auto}
+      PGQUEUE_LEASE_SECONDS: ${PGQUEUE_LEASE_SECONDS:-30}
+      PGQUEUE_RETRY_BASE_BACKOFF_SECONDS: ${PGQUEUE_RETRY_BASE_BACKOFF_SECONDS:-5}
+      PGQUEUE_GATEWAY_MEAN_LATENCY_MS: ${PGQUEUE_GATEWAY_MEAN_LATENCY_MS:-2000}
+      PGQUEUE_GATEWAY_LATENCY_JITTER_PCT: ${PGQUEUE_GATEWAY_LATENCY_JITTER_PCT:-0.25}
+      PGQUEUE_GATEWAY_TRANSIENT_ERROR_RATE: ${PGQUEUE_GATEWAY_TRANSIENT_ERROR_RATE:-0.02}
+      PGQUEUE_GATEWAY_PERMANENT_ERROR_RATE: ${PGQUEUE_GATEWAY_PERMANENT_ERROR_RATE:-0.005}
+    command:
+      - "worker"
+      - "--concurrency"
+      - "${PGQUEUE_DISTRIBUTED_WORKER_CONCURRENCY:-5}"
+      - "--no-with-maintenance"
+    restart: unless-stopped
 
 volumes:
   pgqueue_data:

@@ -306,7 +306,9 @@ class TelemetryCollector:
                 self.latest_health = health
 
                 dt = max(0.1, now_mono - last_sample_time)
-                sent_now = self.sent_count
+                db_sent_total = sum(a.sent_total for a in snap.accounts)
+                sent_now = max(self.sent_count, db_sent_total)
+                self.sent_count = sent_now
                 rps = max(0.0, (sent_now - last_sent) / dt)
                 self.current_rps = rps
                 last_sent = sent_now

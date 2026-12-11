@@ -271,3 +271,21 @@ def test_single_and_comparison_report_generation(tmp_path: Path) -> None:
     assert comp_html.exists()
     assert (tmp_path / "compare" / "comparison.md").exists()
     assert (tmp_path / "compare" / "charts" / "compare_latency.png").exists()
+
+
+def test_cli_distributed_commands_registered() -> None:
+    from typer.testing import CliRunner
+
+    from pgqueue.cli import app
+
+    runner = CliRunner()
+    for args in (
+        ["--help"],
+        ["worker", "--help"],
+        ["maintenance", "--help"],
+        ["enqueue", "--help"],
+        ["watch", "--help"],
+        ["run", "--help"],
+    ):
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, f"CLI failed for {args}: {result.output}"

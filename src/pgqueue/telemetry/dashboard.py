@@ -64,14 +64,15 @@ class LiveDashboard:
         ch_table = Table(title="Sending Channels", expand=True, box=None)
         ch_table.add_column("CH", justify="right", style="cyan", width=4)
         ch_table.add_column("Account", style="white")
-        ch_table.add_column("Tier", width=8)
-        ch_table.add_column("Lane", width=6)
-        ch_table.add_column("Msg ID", justify="right", width=9)
+        ch_table.add_column("Tier", width=6)
+        ch_table.add_column("Lane", width=5)
+        ch_table.add_column("Worker", style="dim", no_wrap=True)
+        ch_table.add_column("Msg", justify="right", width=7)
 
         if snap is not None:
             for ch in snap.channels:
                 if ch.message_id is None:
-                    ch_table.add_row(str(ch.channel_id), "[dim]idle[/dim]", "-", "-", "-")
+                    ch_table.add_row(str(ch.channel_id), "[dim]idle[/dim]", "-", "-", "-", "-")
                 else:
                     tier_style = "bold gold1" if ch.account_tier == "vip" else "white"
                     lane_label = (
@@ -79,15 +80,17 @@ class LiveDashboard:
                         if ch.lane == Lane.TRANSACTIONAL
                         else "[blue]BULK[/blue]"
                     )
+                    worker_label = (ch.worker_id or "-")[:16]
                     ch_table.add_row(
                         str(ch.channel_id),
                         f"[{tier_style}]{ch.account_name or ch.account_id}[/{tier_style}]",
                         f"[{tier_style}]{ch.account_tier or '-'}[/{tier_style}]",
                         lane_label,
+                        worker_label,
                         str(ch.message_id),
                     )
         else:
-            ch_table.add_row("-", "Waiting for first snapshot...", "-", "-", "-")
+            ch_table.add_row("-", "Waiting for first snapshot...", "-", "-", "-", "-")
 
         # Right top: Live KPIs & Postgres Health
         kpi_table = Table(title="Live Metrics & PostgreSQL Health", expand=True, box=None)
